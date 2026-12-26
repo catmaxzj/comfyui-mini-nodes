@@ -1,5 +1,5 @@
 {
-    "version": "1.0.3",
+    "version": "1.1.0",
     "name": "Comfyui-mini-nodes",
-    "description": "A collection of simple custom nodes for ComfyUI, featuring color matching, Image resolution presets, and metadata-aware image saving."
+    "description": "A collection of custom nodes for ComfyUI: parameterized resolution selector, image and video color matching, and metadata-aware image saving."
 }

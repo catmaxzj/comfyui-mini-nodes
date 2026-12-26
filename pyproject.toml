@@ -1,8 +1,8 @@
 [project]
 name = "mini-nodes"
-description = "A collection of custom nodes for ComfyUI, featuring high-precision color matching (MKL, Wavelet, HM), latent size adjustment, and metadata-aware image saving."
-version = "1.0.5"
-license = "MIT" 
+description = "A collection of custom nodes for ComfyUI: parameterized resolution selector, precise image and video color matching, and metadata-aware image saving."
+version = "1.1.0"
+license = "MIT"
 authors = [
     { name = "catmaxzj", email = "maxzjsh@gmail.com" }
 ]
@@ -24,5 +24,10 @@ DisplayName = "Comfyui-mini-nodes"
 Icon = ""
 includes = [
     "nodes_color_match.py",
+    "nodes_video_color_match.py",
+    "nodes_resolution.py",
+    "nodes_image_save.py",
+    "presets.py",
+    "web",
     "node_info.json"
 ]

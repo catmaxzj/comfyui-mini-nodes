@@ -1,39 +1,39 @@
-import torch
+import logging
+
 import numpy as np
-import cv2
+import torch
+
+from .nodes_color_match import resize_float
+
+logger = logging.getLogger(__name__)
+
+MIN_PIXELS = 50
+CHUNK_PIXELS = 4_000_000
 
 # =========================================================
-# 核心统计量 / 变换计算函数（只在 target_image / ref_image 上计算一次）
+# 核心统计量 / 仿射变换计算（只在两个锚点帧上计算一次）
+# 所有方法统一为 corrected = x @ matrix + offset
 # =========================================================
 
-def compute_linear_params(t_pixels, r_pixels):
-    """返回 Linear 方法的 (t_mean, scale, r_mean)，用于 corrected = (img - t_mean) * scale + r_mean"""
-    t_mean = np.mean(t_pixels, axis=0)
-    t_std = np.std(t_pixels, axis=0)
-    r_mean = np.mean(r_pixels, axis=0)
-    r_std = np.std(r_pixels, axis=0)
-    scale = r_std / (t_std + 1e-5)
-    return t_mean, scale, r_mean
+def compute_linear_affine(t_pixels, r_pixels):
+    t_mean, t_std = np.mean(t_pixels, axis=0), np.std(t_pixels, axis=0)
+    r_mean, r_std = np.mean(r_pixels, axis=0), np.std(r_pixels, axis=0)
+    scale = np.clip(r_std / (t_std + 1e-5), 0.5, 2.0)
+    matrix = np.diag(scale).astype(np.float32)
+    offset = (r_mean - t_mean * scale).astype(np.float32)
+    return matrix, offset
 
+def compute_mean_affine(t_pixels, r_pixels):
+    matrix = np.eye(3, dtype=np.float32)
+    offset = (np.mean(r_pixels, axis=0) - np.mean(t_pixels, axis=0)).astype(np.float32)
+    return matrix, offset
 
-def compute_mean_params(t_pixels, r_pixels):
-    """返回 Mean 方法的 (t_mean, r_mean)，用于 corrected = img + (r_mean - t_mean)"""
-    t_mean = np.mean(t_pixels, axis=0)
-    r_mean = np.mean(r_pixels, axis=0)
-    return t_mean, r_mean
-
-
-def compute_mkl_params(t_pixels, r_pixels):
-    """返回 MKL 方法的 (t_mean, transform_matrix, r_mean)，
-    用于 corrected = (img - t_mean) @ transform.T + r_mean"""
+def compute_mkl_affine(t_pixels, r_pixels):
     mu_t = np.mean(t_pixels, axis=0)
     mu_r = np.mean(r_pixels, axis=0)
 
-    t_centered = t_pixels - mu_t
-    r_centered = r_pixels - mu_r
-
-    cov_t = np.cov(t_centered, rowvar=False) + np.eye(3) * 1e-6
-    cov_r = np.cov(r_centered, rowvar=False) + np.eye(3) * 1e-6
+    cov_t = np.cov(t_pixels - mu_t, rowvar=False) + np.eye(3) * 1e-6
+    cov_r = np.cov(r_pixels - mu_r, rowvar=False) + np.eye(3) * 1e-6
 
     try:
         evals_t, evecs_t = np.linalg.eigh(cov_t)
@@ -42,72 +42,72 @@ def compute_mkl_params(t_pixels, r_pixels):
         evals_r, evecs_r = np.linalg.eigh(cov_r)
         sqrt_r = evecs_r @ np.diag(np.sqrt(np.maximum(evals_r, 0))) @ evecs_r.T
 
-        transform = sqrt_r @ inv_sqrt_t
-    except Exception:
-        # 退化为对角缩放矩阵（等价于 Linear 的独立缩放）
-        scale = np.std(r_pixels, axis=0) / (np.std(t_pixels, axis=0) + 1e-6)
-        transform = np.diag(scale)
+        matrix = (sqrt_r @ inv_sqrt_t).T
+    except np.linalg.LinAlgError:
+        matrix = np.diag(np.std(r_pixels, axis=0) / (np.std(t_pixels, axis=0) + 1e-6))
 
-    return mu_t, transform, mu_r
-
-
-# =========================================================
-# 应用变换（向量化，一次性作用于整段视频）
-# =========================================================
-
-def apply_linear_batch(video, t_mean, scale, r_mean):
-    return (video - t_mean) * scale + r_mean
-
-
-def apply_mean_batch(video, t_mean, r_mean):
-    return video + (r_mean - t_mean)
-
-
-def apply_mkl_batch(video, t_mean, transform, r_mean):
-    # video: (N, H, W, 3) -> reshape 成 (N*H*W, 3) 做矩阵乘法，再还原形状
-    n, h, w, c = video.shape
-    flat = video.reshape(-1, c)
-    out = (flat - t_mean) @ transform.T + r_mean
-    return out.reshape(n, h, w, c)
-
+    matrix = matrix.astype(np.float32)
+    offset = (mu_r - mu_t @ matrix).astype(np.float32)
+    return matrix, offset
 
 # =========================================================
-# 强度插值（分段线性：start_frame 之前恒定 start_strength，
-# end_frame 之后恒定 end_strength，中间线性过渡）
+# 帧号 / 强度曲线
 # =========================================================
+
+def resolve_frame_index(frame, num_frames, label):
+    """1-based 正帧号；负数从末尾数（-1 为最后一帧）；越界夹到有效范围。"""
+    raw = num_frames + frame if frame < 0 else max(frame, 1) - 1
+    idx = min(max(raw, 0), num_frames - 1)
+    if idx != raw:
+        logger.warning("[mini_video_color_match] %s=%s 超出范围 1..%d，已使用第 %d 帧", label, frame, num_frames, idx + 1)
+    return idx
 
 def compute_strength_curve(num_frames, start_frame, start_strength, end_frame, end_strength):
-    # start_frame / end_frame 为 1-indexed 用户输入，这里转换成 0-indexed
-    s_idx = max(0, start_frame - 1)
-    e_idx = min(num_frames - 1, end_frame - 1)
-
+    """start_frame 之前取 start_strength，之后在 [start_frame, end_frame] 线性过渡到 end_strength 并保持不变；
+    end_frame <= start_frame 时在 start_frame 处直接切换。帧号均为 1-indexed，end_frame=-1 表示末帧。"""
+    s_idx = max(start_frame - 1, 0)
+    e_idx = num_frames - 1 if end_frame == -1 else end_frame - 1
     idx = np.arange(num_frames, dtype=np.float32)
-    curve = np.empty(num_frames, dtype=np.float32)
 
     if e_idx <= s_idx:
-        # 起止帧重合或异常，直接用 start_strength 全程覆盖
-        curve[:] = start_strength
-    else:
-        curve[:] = np.clip((idx - s_idx) / (e_idx - s_idx), 0.0, 1.0)
-        curve = start_strength + (end_strength - start_strength) * curve
+        return np.where(idx < s_idx, start_strength, end_strength).astype(np.float32)
 
-    curve[:s_idx] = start_strength
-    curve[e_idx + 1:] = end_strength
-    return curve  # shape (N,)
+    t = np.clip((idx - s_idx) / (e_idx - s_idx), 0.0, 1.0)
+    return (start_strength + (end_strength - start_strength) * t).astype(np.float32)
 
+def select_mask_frame(mask_tensor, frame_idx, target_hw):
+    """取与锚点帧同序号的遮罩帧（不足时取最后一帧），并缩放到锚点帧分辨率。"""
+    m = mask_tensor.cpu().float().numpy()
+    if m.ndim == 2:
+        m = m[None, ..., None]
+    elif m.ndim == 3:
+        m = m[..., None]
+    m = m[min(frame_idx, m.shape[0] - 1)]
+    if m.shape[0] != target_hw[0] or m.shape[1] != target_hw[1]:
+        m = resize_float(m[..., 0], target_hw[1], target_hw[0])[..., None]
+    return m
 
 # =========================================================
 # 节点主体
 # =========================================================
 
 class mini_video_color_match:
+    DESCRIPTION = "用参考视频（或单张参考图）的指定帧为视频校色。参考输入为单张图像时，仅使用该图像作为参考锚点。"
+
     @classmethod
     def INPUT_TYPES(s):
         return {
             "required": {
-                "target_video": ("IMAGE",),   # 要被校色的视频帧序列 (N,H,W,C)
-                "target_image": ("IMAGE",),   # 目标锚点图，强制单帧，用于计算颜色统计量
-                "ref_image": ("IMAGE",),      # 参考锚点图，强制单帧
+                "target_video": ("IMAGE",),
+                "ref_video": ("IMAGE",),
+                "target_frame": ("INT", {
+                    "default": 1, "min": -999999, "max": 999999,
+                    "tooltip": "target_video 中作为校色锚点的帧（从 1 开始；-1 表示最后一帧；越界自动夹到有效范围）",
+                }),
+                "ref_frame": ("INT", {
+                    "default": 1, "min": -999999, "max": 999999,
+                    "tooltip": "ref_video 中作为参考锚点的帧（从 1 开始；-1 表示最后一帧；接单张参考图时始终为第 1 帧）",
+                }),
                 "method": (["Linear", "Mean", "MKL"], {
                     "default": "Linear",
                     "tooltip": "Linear: 遮罩校色,RGB独立缩放,色彩参考最直接\nMean: 遮罩校色,平移均值保留原图对比度\nMKL: 无遮罩,通用全局映射,快捷校色最方便"
@@ -119,8 +119,8 @@ class mini_video_color_match:
                 "end_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
             },
             "optional": {
-                "target_mask": ("MASK",),   # 强制单帧，对应 target_image
-                "ref_mask": ("MASK",),      # 强制单帧，对应 ref_image
+                "target_mask": ("MASK",),
+                "ref_mask": ("MASK",),
             }
         }
 
@@ -129,109 +129,64 @@ class mini_video_color_match:
     FUNCTION = "match"
     CATEGORY = "mini_nodes"
 
-    # ---- 工具函数 ----
-
-    @staticmethod
-    def _to_mask3d(mask_tensor):
-        """把 MASK 张量统一转成 (frames, H, W, 1) 的 numpy 数组"""
-        m = mask_tensor.cpu().numpy()
-        if len(m.shape) == 2:
-            m = m[None, ..., None]
-        elif len(m.shape) == 3:
-            m = m[..., None]
-        return m
-
-    @staticmethod
-    def _get_single_frame_mask(mask_tensor, target_hw, node_tag):
-        """从 mask 输入里取第 0 帧，多帧时打印警告；并 resize 到目标图分辨率"""
-        m_all = mini_video_color_match._to_mask3d(mask_tensor)
-        if m_all.shape[0] > 1:
-            print(f"[mini_video_color_match] {node_tag} 输入了 {m_all.shape[0]} 帧，"
-                  f"强制只使用第 1 帧，其余帧被忽略。")
-        m = m_all[0]
-        if m.shape[0] != target_hw[0] or m.shape[1] != target_hw[1]:
-            m = cv2.resize(m[..., 0], (target_hw[1], target_hw[0]),
-                            interpolation=cv2.INTER_LINEAR)[..., None]
-        return m
-
-    def match(self, target_video, target_image, ref_image, method,
+    def match(self, target_video, ref_video, target_frame, ref_frame, method,
               start_frame, start_strength, end_frame, end_strength,
               target_mask=None, ref_mask=None):
 
-        device = target_video.device
-        t_video = target_video.cpu().numpy()          # (N,H,W,3)
-        num_frames = t_video.shape[0]
+        num_frames = target_video.shape[0]
+        t_idx = resolve_frame_index(target_frame, num_frames, "target_frame")
+        r_idx = resolve_frame_index(ref_frame, ref_video.shape[0], "ref_frame")
 
-        # ---- 目标锚点图：强制单帧 ----
-        t_img_np = target_image.cpu().numpy()
-        if t_img_np.shape[0] > 1:
-            print(f"[mini_video_color_match] target_image 输入了 {t_img_np.shape[0]} 帧，"
-                  f"强制只使用第 1 帧，其余帧被忽略。")
-        t_img = t_img_np[0]                            # (H,W,3)
+        t_anchor = target_video[t_idx].cpu().float().numpy()
+        r_anchor = ref_video[r_idx].cpu().float().numpy()
 
-        # ---- 参考锚点图：强制单帧 ----
-        r_img_np = ref_image.cpu().numpy()
-        if r_img_np.shape[0] > 1:
-            print(f"[mini_video_color_match] ref_image 输入了 {r_img_np.shape[0]} 帧，"
-                  f"强制只使用第 1 帧，其余帧被忽略。")
-        r_img = r_img_np[0]                            # (H,W,3)
-
-        # ---- 目标遮罩：强制单帧，对应 target_image ----
         if target_mask is not None:
-            tm = self._get_single_frame_mask(target_mask, t_img.shape[:2], "target_mask")
+            tm = select_mask_frame(target_mask, t_idx, t_anchor.shape[:2])
         else:
-            tm = np.ones((t_img.shape[0], t_img.shape[1], 1), dtype=np.float32)
+            tm = np.ones((t_anchor.shape[0], t_anchor.shape[1], 1), dtype=np.float32)
 
-        # ---- 参考遮罩：强制单帧，对应 ref_image ----
         if ref_mask is not None:
-            rm = self._get_single_frame_mask(ref_mask, r_img.shape[:2], "ref_mask")
+            rm = select_mask_frame(ref_mask, r_idx, r_anchor.shape[:2])
         else:
-            rm = np.ones((r_img.shape[0], r_img.shape[1], 1), dtype=np.float32)
+            rm = np.ones((r_anchor.shape[0], r_anchor.shape[1], 1), dtype=np.float32)
 
-        # ---- 采样像素 ----
-        t_pixels = t_img[tm[..., 0] > 0.1]
-        r_pixels = r_img[rm[..., 0] > 0.1]
+        t_pixels = t_anchor[tm[..., 0] > 0.1]
+        r_pixels = r_anchor[rm[..., 0] > 0.1]
 
-        MIN_PIXELS = 50
         if len(t_pixels) < MIN_PIXELS or len(r_pixels) < MIN_PIXELS:
-            print(f"[mini_video_color_match] target_image 或 ref_image 有效像素过少"
-                  f"(target={len(t_pixels)}, ref={len(r_pixels)})，低于阈值 {MIN_PIXELS}，"
-                  f"跳过校色，原样输出视频。")
+            logger.warning(
+                "[mini_video_color_match] 锚点帧有效像素过少 (target=%d, ref=%d)，低于阈值 %d，跳过校色",
+                len(t_pixels), len(r_pixels), MIN_PIXELS,
+            )
             return (target_video,)
 
-        # ---- 计算锁定的变换参数（只算一次）----
         if method == "Linear":
-            t_mean, scale, r_mean = compute_linear_params(t_pixels, r_pixels)
-            corrected = apply_linear_batch(t_video, t_mean, scale, r_mean)
+            matrix, offset = compute_linear_affine(t_pixels, r_pixels)
         elif method == "Mean":
-            t_mean, r_mean = compute_mean_params(t_pixels, r_pixels)
-            corrected = apply_mean_batch(t_video, t_mean, r_mean)
+            matrix, offset = compute_mean_affine(t_pixels, r_pixels)
         elif method == "MKL":
-            t_mean, transform, r_mean = compute_mkl_params(t_pixels, r_pixels)
-            corrected = apply_mkl_batch(t_video, t_mean, transform, r_mean)
+            matrix, offset = compute_mkl_affine(t_pixels, r_pixels)
         else:
-            corrected = np.copy(t_video)
+            matrix, offset = np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)
 
-        corrected = np.clip(corrected, 0, 1)
-
-        # ---- 强度插值曲线，并与原视频混合 ----
-        end_frame_resolved = num_frames if end_frame == -1 else end_frame
         weights = compute_strength_curve(
-            num_frames, start_frame, start_strength, end_frame_resolved, end_strength
-        )  # (N,)
-        weights = weights.reshape(-1, 1, 1, 1)  # 广播到 (N,H,W,C)
+            num_frames, start_frame, start_strength, end_frame, end_strength
+        )
 
-        final = t_video + (corrected - t_video) * weights
-        final = np.clip(final, 0, 1)
+        device = target_video.device
+        matrix_t = torch.from_numpy(matrix).to(device)
+        offset_t = torch.from_numpy(offset).to(device)
+        weights_t = torch.from_numpy(weights).to(device).view(-1, 1, 1, 1)
 
-        out_tensor = torch.from_numpy(final.astype(np.float32)).to(device)
-        return (out_tensor,)
+        frame_pixels = target_video.shape[1] * target_video.shape[2]
+        frames_per_chunk = max(1, CHUNK_PIXELS // max(frame_pixels, 1))
 
+        out = torch.empty(target_video.shape, dtype=torch.float32, device=device)
+        for start in range(0, num_frames, frames_per_chunk):
+            end = min(start + frames_per_chunk, num_frames)
+            chunk = target_video[start:end].to(dtype=torch.float32)
+            corrected = torch.matmul(chunk, matrix_t) + offset_t
+            blended = chunk + (corrected - chunk) * weights_t[start:end]
+            out[start:end] = blended.clamp(0.0, 1.0)
 
-NODE_CLASS_MAPPINGS = {
-    "mini_video_color_match": mini_video_color_match,
-}
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "mini_video_color_match": "Mini Video Color Match",
-}
+        return (out,)

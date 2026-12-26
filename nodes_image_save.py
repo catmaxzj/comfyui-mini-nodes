@@ -1,8 +1,6 @@
 import os
 import json
-import torch
 import numpy as np
-import datetime
 import folder_paths
 from PIL import Image, PngImagePlugin
 
@@ -17,7 +15,10 @@ class mini_image_save:
         return {
             "required": {
                 "图像": ("IMAGE",),
-                "文件名头": ("STRING", {"default": "%y%m%d_%H%M"}),
+                "文件名头": ("STRING", {
+                    "default": "",
+                    "tooltip": "保存文件的前缀，留空时使用 ComfyUI。可包含格式信息，例如 %date:yyyy-MM-dd% 或 %节点标题.控件名%，也支持 %width%、%height%、%batch_num% 和子目录（如 foo/bar）。",
+                }),
                 "保存工作流": ("BOOLEAN", {"default": True}),
             },
             "hidden": {"prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
@@ -29,22 +30,10 @@ class mini_image_save:
     CATEGORY = "mini_nodes"
 
     def save_images(self, 图像, 文件名头, 保存工作流, prompt=None, extra_pnginfo=None):
-        # 防止路径注入，并清理非法字符
-        文件名头 = os.path.basename(文件名头)
-
-        now = datetime.datetime.now()
-        文件名头 = 文件名头.replace("%date%", now.strftime("%Y-%m-%d"))
-        文件名头 = 文件名头.replace("%time%", now.strftime("%H-%M-%S"))
-        文件名头 = 文件名头.replace("%y", now.strftime("%y"))   # 2位年份
-        文件名头 = 文件名头.replace("%m", now.strftime("%m"))
-        文件名头 = 文件名头.replace("%d", now.strftime("%d"))
-        文件名头 = 文件名头.replace("%H", now.strftime("%H"))
-        文件名头 = 文件名头.replace("%M", now.strftime("%M"))
-        文件名头 = 文件名头.replace("%S", now.strftime("%S"))
-
+        filename_prefix = 文件名头 if 文件名头.strip() else "ComfyUI"
         full_output_folder, filename, counter, subfolder, filename_prefix = (
             folder_paths.get_save_image_path(
-                文件名头, self.output_dir, 图像[0].shape[1], 图像[0].shape[0]
+                filename_prefix, self.output_dir, 图像[0].shape[1], 图像[0].shape[0]
             )
         )
 
@@ -61,8 +50,8 @@ class mini_image_save:
                     for key in extra_pnginfo:
                         metadata.add_text(key, json.dumps(extra_pnginfo[key]))
 
-            # 改成2位递增编号，如 01, 02, 03...
-            file = f"{filename}_{counter + 1:02d}.png"
+            filename_with_batch_num = filename.replace("%batch_num%", str(batch_number))
+            file = f"{filename_with_batch_num}_{counter:05}_.png"
             img.save(
                 os.path.join(full_output_folder, file),
                 pnginfo=metadata,
